@@ -28,7 +28,11 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # The fleet runner, not GitHub-hosted: the prod edge's /v1 default-deny (internal-plus-fleet) refuses
+    # outside addresses with 403 before the secret is read, so on ubuntu-latest this job failed every run
+    # from at least 2026-11-27 to 2026-12-08 (FU-218). Same runner as dealmover-sweeper-trigger.yml.
+    # Its /tmp persists between jobs, so the files below live in the per-job RUNNER_TEMP.
+    runs-on: [self-hosted, vps2]
     steps:
       - name: Curl drift-check endpoint
         id: drift
@@ -46,13 +50,13 @@ jobs:
           url="${EMAIL_INGRESS_URL%/}/v1/admin/email-drift-check?window_hours=${WINDOW}"
           echo "GET ${url}"
 
-          http_code=$(curl -sS -o /tmp/drift.json -w "%{http_code}" \
+          http_code=$(curl -sS -o "${RUNNER_TEMP}/drift.json" -w "%{http_code}" \
             -H "X-Internal-Secret: ${INTERNAL_SECRET}" \
             --max-time 30 \
             "${url}")
 
           echo "HTTP ${http_code}"
-          cat /tmp/drift.json
+          cat "${RUNNER_TEMP}/drift.json"
           echo
 
           if [[ "${http_code}" != "200" ]]; then
@@ -61,10 +65,10 @@ jobs:
           fi
 
           # Pull aggregate counters out of `.data` for the Slack template.
-          total_drift=$(jq -r '.data.total_drift_detected // 0' /tmp/drift.json)
-          total_sent=$(jq -r '.data.total_sent_in_window // 0' /tmp/drift.json)
-          missing_identity=$(jq -r '.data.total_missing_sender_oauth_email // 0' /tmp/drift.json)
-          mailboxes_with_drift=$(jq -r '[.data.mailboxes[]? | select(.drift_count > 0)] | length' /tmp/drift.json)
+          total_drift=$(jq -r '.data.total_drift_detected // 0' "${RUNNER_TEMP}/drift.json")
+          total_sent=$(jq -r '.data.total_sent_in_window // 0' "${RUNNER_TEMP}/drift.json")
+          missing_identity=$(jq -r '.data.total_missing_sender_oauth_email // 0' "${RUNNER_TEMP}/drift.json")
+          mailboxes_with_drift=$(jq -r '[.data.mailboxes[]? | select(.drift_count > 0)] | length' "${RUNNER_TEMP}/drift.json")
 
           echo "total_drift=${total_drift}"          >> "$GITHUB_OUTPUT"
           echo "total_sent=${total_sent}"            >> "$GITHUB_OUTPUT"
@@ -90,7 +94,7 @@ jobs:
             | select(.drift_count > 0)
             | "• mb \(.mailbox_id) `\(.mailbox_email)` — drift \(.drift_count)/\(.sent_in_window)"
               + (if (.drift_examples // []) | length > 0 then "\n    " + ((.drift_examples // [])[0:3] | join("\n    ")) else "" end)
-          ' /tmp/drift.json)
+          ' "${RUNNER_TEMP}/drift.json")
 
           headline=":rotating_light: *Email OAuth identity drift detected* — last ${WINDOW}h"
           body=$(printf "Drifted sends: *%s* across *%s* mailbox(es), out of %s total sends. Missing identity: %s.\nAffected mailboxes:\n%s\n<%s|Workflow run>" \
@@ -103,7 +107,7 @@ jobs:
               { type: "section", text: { type: "mrkdwn", text: $headline } },
               { type: "section", text: { type: "mrkdwn", text: $body } }
             ]
-          }' > /tmp/slack-payload.json
+          }' > "${RUNNER_TEMP}/slack-payload.json"
           echo "payload written"
 
       - name: Post Slack alarm
@@ -116,7 +120,7 @@ jobs:
             echo "::error::SLACK_WEBHOOK_DEPLOYS is not set"
             exit 1
           fi
-          curl -fsSL -X POST -H "Content-Type: application/json" -d @/tmp/slack-payload.json "${SLACK_WEBHOOK}"
+          curl -fsSL -X POST -H "Content-Type: application/json" -d @"${RUNNER_TEMP}/slack-payload.json" "${SLACK_WEBHOOK}"
 
       - name: All clean — no alarm
         if: steps.drift.outputs.total_drift == '0'
