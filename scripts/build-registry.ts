@@ -11,6 +11,7 @@ import path from "node:path";
 type Severity = "critical" | "high" | "medium" | "low";
 type Role = "ADMIN" | "MEMBER" | "SUPER_ADMIN" | "ANY" | "PAID_ADMIN";
 type TestType = "page-load" | "functional" | "destructive" | "security" | "performance" | "regression";
+type Gated = "soak" | "paid";
 
 type RegistryEntry = {
   id: string;
@@ -25,7 +26,29 @@ type RegistryEntry = {
   file: string | null;
   expected?: string;
   notes?: string;
+  gated?: Gated;
   last_audited_at: string | null;
+};
+
+// Tests that run only when an env switch is on, so every ordinary scheduled run reports them NOT_EXEC by design (a
+// skipIf test never runs, and runner/lib/reporter.ts maps that to NOT_EXEC). The prod deploy gate blocks on a critical or
+// high NOT_EXEC and skips the ones the registry marks `gated`; without the mark, FE-AUTH-021 (critical) alone would block
+// every deploy for good. A FAIL of a gated test still blocks.
+//   soak  describe.skipIf(!SOAK), RATELIMIT_SOAK=1  runner/tests/auth/fe-auth-ratelimit.test.ts
+//   paid  test.skipIf(!PAID),     QA_RUN_PAID=1     runner/tests/auth/fe-reg.test.ts
+// Keep this list to the tests that really are skipIf-gated: a test that stops running for any other reason must stay a
+// blocker, not a gated one.
+const GATED_IDS: Record<string, Gated> = {
+  "FE-AUTH-021": "soak",
+  "FE-AUTH-022": "soak",
+  "FE-AUTH-023": "soak",
+  "FE-REG-014": "paid",
+  "FE-REG-015": "paid",
+  "FE-REG-016": "paid",
+  "FE-REG-017": "paid",
+  "FE-REG-018": "paid",
+  "FE-REG-019": "paid",
+  "FE-REG-020": "paid"
 };
 
 const LINKEDIN_PREFIXES = ["FE-LINK-", "FE-ACT-LIC-", "FE-ACT-LIM-", "FE-LIN-"];
@@ -166,6 +189,9 @@ function mergeEntry(parsed: RegistryEntry, prev: RegistryEntry): RegistryEntry {
   };
   if (prev.expected) merged.expected = prev.expected;
   if (prev.notes) merged.notes = prev.notes;
+  // `gated` is deliberately NOT carried over from `prev`: GATED_IDS is its only source (stamped after the merge, in
+  // main()), so deleting an id there un-gates it on the next rebuild. A stale mark that outlived its test's skipIf would
+  // quietly stop that test's NOT_EXEC from blocking a deploy, whereas a missing mark only makes the gate stricter.
   return merged;
 }
 
@@ -271,6 +297,13 @@ async function main() {
       mergedById.set(id, prev);
       carriedForward++;
     }
+  }
+  // Stamp `gated` last, on parsed and carried-forward entries alike (FE-AUTH-021..023 exist only in registry.json, so
+  // the md pass never sees them). An id the registry does not hold is a typo in GATED_IDS: stop, do not skip it.
+  for (const [id, gated] of Object.entries(GATED_IDS)) {
+    const entry = mergedById.get(id);
+    if (!entry) throw new Error(`GATED_IDS names ${id}, which is not in the registry`);
+    entry.gated = gated;
   }
   const entries = Array.from(mergedById.values()).sort((a, b) => a.id.localeCompare(b.id));
   if (existingById.size) {

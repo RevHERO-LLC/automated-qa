@@ -184,6 +184,40 @@ export async function loginAs(role: AuthRole): Promise<{ context: BrowserContext
   });
 }
 
+// A logged-in context that belongs to ONE test and touches no shared state: a brand-new browser context that logs in
+// through the BFF and lands on the app. It takes no session lock and neither reads nor writes the cached session file
+// under SESSION_DIR; the caller closes the context.
+//
+// Use it where the test is ABOUT the login (FE-AUTH-002: "a fresh login works"). loginAs() can only be made to do a
+// real login by deleting the shared cache first (invalidateSession), and deleting it while the test files run in
+// parallel (vitest.config.ts: fileParallelism) sends every concurrent loginAs("ADMIN") down the cold-cache path above,
+// where they queue on one lock; the lock can be waited on for 5 minutes (session-lock.ts DEFAULT_MAX_WAIT_MS), the test
+// has 90 s, and FE-AUTH-002 itself timed out that way (scheduled-20261128T163059).
+//
+// The landing sequence deliberately mirrors loginAs()'s cold path, including its single re-login.
+export async function loginFresh(role: AuthRole): Promise<{ context: BrowserContext; page: Page }> {
+  const b = await getBrowser();
+  const context = await b.newContext({ baseURL: getAreaUrls().base, viewport: { width: 1440, height: 900 } });
+  try {
+    const page = await context.newPage();
+    await performLoginViaApi(context, role);
+    await page.goto("/automation-campaign", { waitUntil: "domcontentloaded" });
+    if (!(await ensureAuthedRender(page))) {
+      await performLoginViaApi(context, role);
+      await page.goto("/automation-campaign", { waitUntil: "domcontentloaded" });
+      if (!(await ensureAuthedRender(page))) {
+        throw new Error(
+          `[auth] loginFresh(${role}) could not establish an authenticated session (still at ${page.url()})`
+        );
+      }
+    }
+    return { context, page };
+  } catch (err) {
+    await context.close().catch(() => {});
+    throw err;
+  }
+}
+
 // Result of a single, non-retrying login POST. 429 is reported rather than
 // thrown so callers can decide how to wait — the worker-side fallback
 // (performLoginViaApi, one capped retry) and globalSetup's prewarmLogin

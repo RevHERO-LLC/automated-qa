@@ -2,7 +2,7 @@
 // Each test name is prefixed with the registry ID so the reporter can match.
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import type { Page } from "playwright";
-import { freshContext, loginAs, closeBrowser, invalidateSession } from "../../fixtures/auth.js";
+import { freshContext, loginAs, loginFresh, closeBrowser, invalidateSession } from "../../fixtures/auth.js";
 import { bffClient, bffLogin, bffForgotPassword, bffResetPassword } from "../../fixtures/api.js";
 import { getCredentials } from "../../lib/context.js";
 import { closePool } from "../../fixtures/db.js";
@@ -13,8 +13,25 @@ import { expectVisible } from "../../fixtures/dom.js";
 // "Logging in..." -- an exact-label locator (/^login$/i) misses the button in both cases. So: the label
 // check accepts either spelling, and every interaction goes through the form's own submit button.
 const LOGIN_BUTTON_NAME = /^log ?in$/i;
+const LOGIN_SUBMIT_SELECTOR = 'form:has(input[type="password"]) button[type="submit"]';
 function loginSubmit(page: Page) {
-  return page.locator('form:has(input[type="password"]) button[type="submit"]').first();
+  return page.locator(LOGIN_SUBMIT_SELECTOR).first();
+}
+
+// The form is in the server-rendered HTML, but its submit button is `disabled` until React has hydrated it
+// (LoginForm.tsx: `disabled={isLoading || !hydrated}`), so a click before hydration just waits for "enabled" and, in a
+// slow staging window, runs out of time (scheduled-20261128T115029: 30 s of "element is not enabled"). Waits for the
+// ENABLED button, up to 45 s; if hydration has not come by then (a script chunk that failed to load is the usual cause)
+// the page is reloaded once and waited on again. Throws if the second wait also runs out.
+const HYDRATION_WAIT_MS = 45_000;
+async function waitForLoginSubmitEnabled(page: Page): Promise<void> {
+  const enabled = page.locator(`${LOGIN_SUBMIT_SELECTOR}:not([disabled])`).first();
+  try {
+    await enabled.waitFor({ state: "visible", timeout: HYDRATION_WAIT_MS });
+  } catch {
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await enabled.waitFor({ state: "visible", timeout: HYDRATION_WAIT_MS });
+  }
 }
 
 describe("Authentication (FE-AUTH)", () => {
@@ -43,10 +60,13 @@ describe("Authentication (FE-AUTH)", () => {
   });
 
   test("FE-AUTH-002 — Login with valid credentials → redirect to /automation-campaign", async () => {
-    invalidateSession("ADMIN");
-    const { page, context } = await loginAs("ADMIN");
+    // loginFresh(), not invalidateSession() + loginAs(): that deleted the ADMIN session file every other test file shares,
+    // while they were running in parallel, so each of them went down the cold-cache lock and this test then waited out its
+    // own 90 s cap behind them (scheduled-20261128T163059). loginFresh() makes a real login of its own, in a new context,
+    // with no lock and no write to the shared cache.
+    const { page, context } = await loginFresh("ADMIN");
     try {
-      // loginAs() already navigated past /login; it lands on /automation-campaign.
+      // loginFresh() already navigated past /login; it lands on /automation-campaign.
       await page.waitForURL((url) => url.pathname.startsWith("/automation-campaign"), { timeout: 30_000 });
       expect(page.url()).toContain("/automation-campaign");
     } finally {
@@ -89,21 +109,19 @@ describe("Authentication (FE-AUTH)", () => {
     const { page, context } = await freshContext();
     try {
       await page.goto("/login", { waitUntil: "domcontentloaded" });
+      await waitForLoginSubmitEnabled(page);
       await loginSubmit(page).click();
-      // FE form validation OR BFF rejection should fire — wait for one.
-      await expectVisible(
-        page
-          .locator('input[type="email"]')
-          .or(page.getByText(/required|invalid|enter.*email|enter.*password/i))
-          .first(),
-        { timeout: 5_000 }
-      );
+      // The form's own validation answers an empty submit with a message ("Email is required", login.schema.ts). Match
+      // the message: the check this replaces also accepted `input[type="email"]`, which is on the page whatever the
+      // form does, so it could not fail.
+      await expectVisible(page.getByText(/required|invalid/i).first(), { timeout: 5_000 });
       // Should still be on /login after a missing-field submission.
       expect(page.url()).toContain("/login");
     } finally {
       await context.close();
     }
-  });
+    // Two 45 s hydration waits, a reload and the check outlast the global 90 s cap; give the real error room to surface.
+  }, 150_000);
 
   test("FE-AUTH-006 — Eye icon on password field toggles show/hide", async () => {
     const { page, context } = await freshContext();

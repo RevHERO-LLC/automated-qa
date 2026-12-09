@@ -5,7 +5,8 @@ no id-prefix filter, no freshness check. The LIVE gates have since drifted
 (`self-hosted`, `curl -fsSLk`, 5 repos gained a `grep -E` id-prefix filter) and
 been hardened (freshness + NOT_EXEC + critical/high). Re-running this would
 REVERT every one of those. To harden the existing inline gates, use the
-in-place, filter-preserving `harden-deploy-gate.py` instead. Kept for history.
+in-place `harden-deploy-gate.py` instead (it reads a git ref, and drops the 5
+id filters that match no registry id). Kept for history.
 
 Applies the Phase 4 deploy-prod.yml patch (qa-gate + notify-prod-deploy reuse)
 to all 13 service repos.

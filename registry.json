@@ -1785,7 +1785,8 @@
       "file": "runner/tests/auth/fe-auth-ratelimit.test.ts",
       "expected": "Repeated wrong-password attempts on same email return 429 within 30 attempts; retry_after_seconds in body.data.",
       "notes": "Source: ratelimit.go in BFF, integrated into auth.handler.go.",
-      "last_audited_at": "2026-04-30T18:19:29.723Z"
+      "last_audited_at": "2026-04-30T18:19:29.723Z",
+      "gated": "soak"
     },
     {
       "id": "FE-AUTH-022",
@@ -1802,7 +1803,8 @@
         "p0"
       ],
       "file": "runner/tests/auth/fe-auth-ratelimit.test.ts",
-      "last_audited_at": "2026-04-30T18:19:29.723Z"
+      "last_audited_at": "2026-04-30T18:19:29.723Z",
+      "gated": "soak"
     },
     {
       "id": "FE-AUTH-023",
@@ -1819,7 +1821,8 @@
         "p0"
       ],
       "file": "runner/tests/auth/fe-auth-ratelimit.test.ts",
-      "last_audited_at": "2026-04-30T18:19:29.723Z"
+      "last_audited_at": "2026-04-30T18:19:29.723Z",
+      "gated": "soak"
     },
     {
       "id": "FE-CAMP-001",
@@ -5164,7 +5167,8 @@
         "paid"
       ],
       "file": "runner/tests/auth/fe-reg.test.ts",
-      "last_audited_at": null
+      "last_audited_at": null,
+      "gated": "paid"
     },
     {
       "id": "FE-REG-015",
@@ -5180,7 +5184,8 @@
         "paid"
       ],
       "file": "runner/tests/auth/fe-reg.test.ts",
-      "last_audited_at": null
+      "last_audited_at": null,
+      "gated": "paid"
     },
     {
       "id": "FE-REG-016",
@@ -5196,7 +5201,8 @@
         "paid"
       ],
       "file": "runner/tests/auth/fe-reg.test.ts",
-      "last_audited_at": null
+      "last_audited_at": null,
+      "gated": "paid"
     },
     {
       "id": "FE-REG-017",
@@ -5212,7 +5218,8 @@
         "paid"
       ],
       "file": "runner/tests/auth/fe-reg.test.ts",
-      "last_audited_at": null
+      "last_audited_at": null,
+      "gated": "paid"
     },
     {
       "id": "FE-REG-018",
@@ -5228,7 +5235,8 @@
         "paid"
       ],
       "file": "runner/tests/auth/fe-reg.test.ts",
-      "last_audited_at": null
+      "last_audited_at": null,
+      "gated": "paid"
     },
     {
       "id": "FE-REG-019",
@@ -5244,7 +5252,8 @@
         "paid"
       ],
       "file": "runner/tests/auth/fe-reg.test.ts",
-      "last_audited_at": null
+      "last_audited_at": null,
+      "gated": "paid"
     },
     {
       "id": "FE-REG-020",
@@ -5260,7 +5269,8 @@
         "paid"
       ],
       "file": "runner/tests/auth/fe-reg.test.ts",
-      "last_audited_at": null
+      "last_audited_at": null,
+      "gated": "paid"
     },
     {
       "id": "FE-REG-021",

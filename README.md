@@ -76,8 +76,14 @@ Reports drop to `runner/reports/<run-id>/`. Failure screenshots go to `runner/re
 
 | Severity → status mapping | Behavior |
 |---|---|
-| `severity: critical` failing | Prod deploy **blocked** — qa-gate exits 1 |
-| `severity: high` / `medium` / `low` failing | Deploy proceeds, GitHub Issue stays open until fixed |
+| `severity: critical` or `high` failing (FAIL) | Prod deploy **blocked** — qa-gate exits 1 |
+| `severity: critical` or `high` that did not run (NOT_EXEC) | Prod deploy **blocked**, unless the registry marks the entry `gated` (see Test conventions) |
+| Report older than 36 h (`summary.finished_at`) | Prod deploy **blocked** |
+| `severity: medium` / `low` failing | Deploy proceeds, GitHub Issue stays open until fixed |
+
+That is the gate `scripts/harden-deploy-gate.py` writes into each service repo's `deploy-prod.yml` (`--self-test` runs it against fixture
+reports). A repo that has not been patched yet still blocks only on a critical FAIL. Patch the repos only after `registry.json` with
+`gated` is on this repo's `main`: the gate reads it from there, and without it the soak/paid tests' NOT_EXEC blocks every deploy.
 
 ## Fixture catalog (runner/fixtures/)
 
@@ -137,8 +143,9 @@ Reports drop to `runner/reports/<run-id>/`. Failure screenshots go to `runner/re
 
 ## Test conventions
 
-- **Severity → CI behavior.** `severity: critical` blocks prod deploys. `high` / `medium` / `low` open issues but don't block. Set thoughtfully — `critical` is for anti-enumeration, login rate-limit, IDOR, SQL injection, payment integrity, multi-tenant isolation. Functional bugs are usually `high`.
-- **Tags.** `@paid` tests run only when `QA_RUN_PAID=1` (avoids touching real payment processors). `@needs-toky`, `@needs-pipedrive`, `@needs-google-oauth` mark fixtures that need external creds. The CI gate skips tagged tests cleanly.
+- **Severity → CI behavior.** `severity: critical` and `high` block prod deploys (a FAIL, or a NOT_EXEC that is not `gated`); `medium` / `low` open issues but don't block. Set thoughtfully — `critical` is for anti-enumeration, login rate-limit, IDOR, SQL injection, payment integrity, multi-tenant isolation. Functional bugs are usually `high`, and a flaky `high` test now holds up deploys, so fix the flake rather than the severity.
+- **Tags.** `@paid` tests run only when `QA_RUN_PAID=1` (avoids touching real payment processors). `@needs-toky`, `@needs-pipedrive`, `@needs-google-oauth` mark fixtures that need external creds.
+- **`gated` (registry field).** A test that runs only when an env switch is on is NOT_EXEC in every ordinary run (`RATELIMIT_SOAK=1`: FE-AUTH-021..023, `soak`; `QA_RUN_PAID=1`: FE-REG-014..020, `paid`). The registry marks such an entry `"gated": "soak" | "paid"` and the deploy gate does not block on its NOT_EXEC; a FAIL of it still blocks. The list lives in `GATED_IDS` in `scripts/build-registry.ts` (a rebuild stamps it; it is not carried over from the old file). Add a new `skipIf` test there, or its NOT_EXEC blocks every deploy.
 - **Avoid the FE login form for fixture purposes.** Use `loginAs(role)` (which hits the BFF API). Tests that explicitly verify the FORM (e.g., FE-AUTH-019 spinner, FE-AUTH-020 rate limit) interact with the form directly and use deliberately-wrong credentials so they don't burn rate-limit budget on the real test admin.
 - **Cleanup is mandatory.** Use `withCleanup` or pass a cleanup registry into your test. Per-test cleanup registers in LIFO order — tests that create rows clean them up on exit.
 - **No data assumptions.** Maggie has 2 seeded campaigns (id 4 active + id 5 inactive), 3 deals, 1 phone number, 3 SMS messages, a connected Gmail mailbox. Anything beyond those fixtures gets created and cleaned up per-test.
@@ -187,7 +194,8 @@ automated-qa/
 │   └── notify-prod-deploy.yml    # reusable workflow called by 13 service repos
 ├── scripts/
 │   ├── build-registry.ts         # parses test-registry.md → registry.json
-│   ├── apply-deploy-gate.py      # one-shot patch for 13 service repos' deploy-prod.yml
+│   ├── apply-deploy-gate.py      # SUPERSEDED one-shot patch for 13 service repos' deploy-prod.yml
+│   ├── harden-deploy-gate.py     # hardens the gate in all 23 service repos' deploy-prod.yml (reads a git ref; --self-test)
 │   ├── sync-qa-issues.sh         # called by qa-staging.yml after each run
 │   └── setup-vps2-audit.sh       # one-shot bootstrap for the claude-audit user
 ├── qa-reports/                   # phase verification reports (1-7)

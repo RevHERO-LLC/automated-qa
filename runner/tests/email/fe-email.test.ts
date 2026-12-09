@@ -248,6 +248,11 @@ describe("Email System (FE-EMAIL)", () => {
       // "sheet"). A seat with no connected mailbox gets a card that says so, with a link to Settings > Email accounts,
       // instead of a dead form; that is the FE's designed answer for that seat, so it is accepted too.
       await page.goto("/inbox?tab=email", { waitUntil: "domcontentloaded" });
+      // Let the inbox shell settle before looking for New Message, as FE-EMAIL-001/004/006/009 do. Without it the click
+      // starts on a shell that is still loading, and in a slow staging window the button was not there for the whole
+      // 50 s the click helper tries (scheduled-20261205T161629). A hypothesis, not a proven fix: the one failure it
+      // targets has no log of what the page showed.
+      await waitForInboxList(page);
       const { sheet, state } = await openNewEmailSheet(page);
       if (state === "form") {
         // To: the sheet's recipient field is a chip control whose entry point is a button named "Add a To recipient", not a
