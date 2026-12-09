@@ -34,7 +34,15 @@ fi
 
 mkdir -p /var/lib/offsite-backup-deadman
 systemctl daemon-reload
-systemctl enable --now offsite-backup-deadman.timer
+# Do not start a timer whose first run can only fail: with the placeholder webhook the check cannot deliver anything
+# (same guard as ops/swarm-node-watch/install.sh). Fill the env file, run the manual test below, then enable the timer.
+if grep -q '^SLACK_WEBHOOK=\(REPLACE_ME\)\?$' "${ENV_FILE}"; then
+  echo "[install] SLACK_WEBHOOK is not set in ${ENV_FILE} — the timer is NOT enabled yet."
+  echo "[install] Next: set SLACK_WEBHOOK and AWS_PROFILE, run the manual test below, then:  systemctl enable --now offsite-backup-deadman.timer"
+else
+  systemctl enable --now offsite-backup-deadman.timer
+  echo "[install] timer enabled."
+fi
 echo "[install] done."
 echo ""
 systemctl list-timers offsite-backup-deadman.timer --no-pager || true
