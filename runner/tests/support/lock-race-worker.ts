@@ -13,6 +13,17 @@
 //
 // Records one line per simulated login to <sessionDir>/logins.log so the
 // test can assert on the total count across every worker process.
+//
+// Start barrier: before it races, each worker writes <sessionDir>/ready-<pid>
+// and then waits for the parent test to write <sessionDir>/go (which it does
+// only once EVERY worker has written its ready file). A cold-started tsx
+// process takes about a second to boot, and how long it takes varies by far
+// more than the 150 ms the simulated login lasts, so without the barrier
+// workers spawned together do not reach the race together: under load the
+// first has finished (and written the state file) before the last has even
+// started, and the "unlocked" control then counts ONE login ("expected 1 to be
+// greater than 1", 2 of 27 scheduled runs). With it, every worker starts the
+// race inside the same few milliseconds, whatever the load.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { withSessionLock, lockPathFor } from "../../lib/session-lock.js";
@@ -33,6 +44,24 @@ const mode: "locked" | "unlocked" = modeArg;
 const ROLE = "admin";
 const stateFile = path.join(sessionDir, `${ROLE}.json`);
 const loginsLog = path.join(sessionDir, "logins.log");
+
+// Announce this worker, then spin until the parent says go. Synchronous on purpose: a 1 ms Atomics.wait is a finer
+// poll than a setTimeout (whose resolution can be 15 ms on Windows), so the workers leave the barrier within a few ms of
+// each other. A worker whose parent is gone gives up after 30 s instead of spinning forever.
+const BARRIER_TIMEOUT_MS = 30_000;
+function enterStartBarrier(): void {
+  fs.writeFileSync(path.join(sessionDir, `ready-${process.pid}`), "");
+  const goFile = path.join(sessionDir, "go");
+  const deadline = Date.now() + BARRIER_TIMEOUT_MS;
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(goFile)) {
+    if (Date.now() > deadline) {
+      console.error(`lock-race-worker: no go file after ${BARRIER_TIMEOUT_MS} ms (is the parent test gone?)`);
+      process.exit(3);
+    }
+    Atomics.wait(nap, 0, 0, 1);
+  }
+}
 
 async function fakeLoginAndPersist(): Promise<void> {
   // Simulate login latency — long enough that, in the "unlocked" control
@@ -58,6 +87,7 @@ async function ensureLoggedInLocked(): Promise<void> {
   });
 }
 
+enterStartBarrier();
 (mode === "locked" ? ensureLoggedInLocked() : ensureLoggedInUnlocked())
   .then(() => process.exit(0))
   .catch((err) => {

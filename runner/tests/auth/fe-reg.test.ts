@@ -6,7 +6,7 @@ import type { Page } from "playwright";
 import { freshContext, loginAs, closeBrowser } from "../../fixtures/auth.js";
 import { bffClient } from "../../fixtures/api.js";
 import { getCredentials } from "../../lib/context.js";
-import { expectVisible } from "../../fixtures/dom.js";
+import { clickUntilVisible, expectVisible } from "../../fixtures/dom.js";
 
 const PAID = process.env.QA_RUN_PAID === "1";
 const SUBMIT_BUTTON = /register|registering|get started|sign up|next|continue|submit/i;
@@ -42,11 +42,11 @@ describe("Registration wizard (FE-REG)", () => {
       await page.goto("/signup?step=1", { waitUntil: "domcontentloaded" });
       const submit = page.getByRole("button", { name: SUBMIT_BUTTON }).first();
       await submit.waitFor({ state: "visible", timeout: 15_000 });
-      await submit.click();
-      await expectVisible(
-        page.getByText(/required|invalid|enter.*email|enter.*password/i).first(),
-        { timeout: 5_000 }
-      );
+      // The "Sign up" button is in the server-rendered HTML as an ENABLED <button type="button"> before React gives it
+      // its onClick (RegisterForm.tsx), so a click that comes early is lost without an error: this test failed 6 times in
+      // 27 scheduled runs on exactly that. Keep clicking (the validation is idempotent) until the error shows; the
+      // assertion itself is unchanged: this message must be on the page.
+      await clickUntilVisible(submit, page.getByText(/required|invalid|enter.*email|enter.*password/i).first());
       const url = new URL(page.url());
       const step = url.searchParams.get("step") ?? "1";
       expect(["1", "0"]).toContain(step);
@@ -59,15 +59,15 @@ describe("Registration wizard (FE-REG)", () => {
     const { page, context } = await freshContext();
     try {
       await page.goto("/signup?step=1", { waitUntil: "domcontentloaded" });
-      await page.locator('input[type="email"]').first().fill("not-an-email");
-      await page.locator('input[type="password"]').first().fill("ValidPass123!");
       const submit = page.getByRole("button", { name: SUBMIT_BUTTON }).first();
       await submit.waitFor({ state: "visible", timeout: 15_000 });
-      await submit.click();
-      await expectVisible(
-        page.getByText(/invalid email|email.*invalid|valid email/i).first(),
-        { timeout: 5_000 }
-      );
+      // Early-click race: see FE-REG-002. The fields are filled in again before every click, in case hydration reset them.
+      await clickUntilVisible(submit, page.getByText(/invalid email|email.*invalid|valid email/i).first(), {
+        prepare: async () => {
+          await page.locator('input[type="email"]').first().fill("not-an-email");
+          await page.locator('input[type="password"]').first().fill("ValidPass123!");
+        }
+      });
     } finally {
       await context.close();
     }
@@ -78,15 +78,20 @@ describe("Registration wizard (FE-REG)", () => {
     try {
       await page.goto("/signup?step=1", { waitUntil: "domcontentloaded" });
       const passInput = page.locator('input[type="password"]').first();
-      await passInput.fill("abc");
-      await passInput.blur();
-      await page.locator('input[type="email"]').first().fill(`weak-pass-${Date.now()}@yopmail.com`);
+      const email = `weak-pass-${Date.now()}@yopmail.com`;
       const submit = page.getByRole("button", { name: SUBMIT_BUTTON }).first();
       await submit.waitFor({ state: "visible", timeout: 15_000 });
-      await submit.click();
-      await expectVisible(
+      // Early-click race: see FE-REG-002. The fields are filled in again before every click, in case hydration reset them.
+      await clickUntilVisible(
+        submit,
         page.getByText(/weak|strength|at least|too short|password must|password.*characters/i).first(),
-        { timeout: 5_000 }
+        {
+          prepare: async () => {
+            await passInput.fill("abc");
+            await passInput.blur();
+            await page.locator('input[type="email"]').first().fill(email);
+          }
+        }
       );
     } finally {
       await context.close();

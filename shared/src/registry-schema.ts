@@ -40,6 +40,14 @@ export const Tag = z.enum([
 ]);
 export type Tag = z.infer<typeof Tag>;
 
+// A test that runs only when an env switch is on, so every ordinary scheduled run reports it NOT_EXEC by design:
+//   soak: RATELIMIT_SOAK=1 (runner/tests/auth/fe-auth-ratelimit.test.ts, FE-AUTH-021..023)
+//   paid: QA_RUN_PAID=1    (runner/tests/auth/fe-reg.test.ts, FE-REG-014..020)
+// The prod deploy gate (harden-deploy-gate.py) blocks on a critical/high NOT_EXEC, but skips the NOT_EXEC of an entry that
+// carries this field. It still blocks on a FAIL of one.
+export const Gated = z.enum(["soak", "paid"]);
+export type Gated = z.infer<typeof Gated>;
+
 export const RegistryEntry = z.object({
   id: z.string(),
   description: z.string(),
@@ -53,6 +61,7 @@ export const RegistryEntry = z.object({
   file: z.string().nullable().default(null),
   expected: z.string().optional(),
   notes: z.string().optional(),
+  gated: Gated.optional(),
   last_audited_at: z.string().nullable().default(null)
 });
 export type RegistryEntry = z.infer<typeof RegistryEntry>;
