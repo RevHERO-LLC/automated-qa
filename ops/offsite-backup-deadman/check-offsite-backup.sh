@@ -7,7 +7,7 @@
 # THIS check — deliberately a separate process on a separate host (VPS2 systemd timer) — looks at the S3 side and
 # Slacks when the newest offsite object is too old.
 #
-# It runs  aws s3api list-objects-v2 --bucket $S3_BUCKET --prefix $S3_PREFIX --query 'max(Contents[].LastModified)'
+# It runs  aws s3api list-objects-v2 --bucket $S3_BUCKET --prefix $S3_PREFIX --query 'max(Contents[].LastModified || `[]`)'
 # with a READ-ONLY IAM identity (the backup host's key is write-only by design, so it cannot be used here), and alerts:
 #   * newest object older than STALE_HOURS (default 26) or the prefix is EMPTY -> kind "stale"  (definitive, at once)
 #   * the AWS call fails / unparsable / future timestamp                   -> kind "failed" (needs CONFIRM_RUNS
@@ -90,7 +90,10 @@ observe() {
   if ! command -v aws >/dev/null 2>&1; then OBS=config; REASON="aws CLI not installed on this host"; return; fi
   err="$(mktemp)"
   out="$(aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$S3_PREFIX" \
-          --query 'max(Contents[].LastModified)' --output text 2>"$err")"
+          --query 'max(Contents[].LastModified || `[]`)' --output text 2>"$err")"
+  # `|| []`: an EMPTY prefix returns no Contents at all, and max(null) makes the real CLI exit 255, which would turn the
+  # one case this check exists for (the 2026-11 incident) into a delayed, mislabelled "failed". With the default the CLI
+  # prints None and the empty branch below reports it as stale at once.
   rc=$?
   if [ "$rc" -ne 0 ]; then
     OBS=failed; REASON="aws s3api list-objects-v2 failed (rc=${rc}: $(head -c 200 "$err" | tr -d '\n'))"

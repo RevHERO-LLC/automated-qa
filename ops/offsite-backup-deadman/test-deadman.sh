@@ -17,6 +17,14 @@ cat > "${MOCKBIN}/aws" <<'MOCKAWS'
 #!/usr/bin/env bash
 echo "aws $*" >> "${MOCK_LOG}/aws.log"
 if [ "${MOCK_AWS_RC:-0}" != 0 ]; then echo "${MOCK_AWS_ERR:-An error occurred (AccessDenied) when calling the ListObjectsV2 operation}" >&2; exit "${MOCK_AWS_RC}"; fi
+if [ "${MOCK_AWS_EMPTY:-0}" = 1 ]; then
+  # What the REAL AWS CLI does on an EMPTY prefix: the response has no Contents, so max(Contents[].LastModified) is
+  # max(null), which JMESPath rejects and the CLI exits 255. Only a query that defaults the list (|| `[]`) prints None.
+  # (Verified against the real CLI by the P7 deferral verifier, 2026-12-09; the old mock printed None for any query.)
+  case "$*" in *'|| `[]`'*) printf 'None\n'; exit 0 ;; esac
+  echo "In function max(), invalid type for value: None, expected one of: ['array-number', 'array-string'], received: \"null\"" >&2
+  exit 255
+fi
 printf '%s\n' "${MOCK_AWS_OUT:-None}"
 MOCKAWS
 cat > "${MOCKBIN}/curl" <<'MOCKCURL'
@@ -39,7 +47,7 @@ new_case() {
   CASE="${WORK}/case.$RANDOM$RANDOM"; mkdir -p "${CASE}/log"
   export MOCK_LOG="${CASE}/log" STATE_DIR="${CASE}/state" DEADMAN_NOW_EPOCH="${NOW}"
   export SLACK_WEBHOOK="https://hooks.invalid/T/B/x" LANE_LABEL=test
-  unset MOCK_AWS_OUT MOCK_AWS_RC MOCK_AWS_ERR MOCK_SLACK_FAIL TEST_ALERT
+  unset MOCK_AWS_OUT MOCK_AWS_RC MOCK_AWS_ERR MOCK_AWS_EMPTY MOCK_SLACK_FAIL TEST_ALERT
 }
 run() { bash "${SCRIPT}" >"${CASE}/out" 2>&1; echo $?; }
 posts() { grep -c '^---- POST' "${MOCK_LOG}/slack.log" 2>/dev/null || echo 0; }
@@ -66,8 +74,9 @@ check "recover: second post" "$(posts)" 2
 grep -q "RECOVERED" "${MOCK_LOG}/slack.log" && echo "PASS  recover: RECOVERED message" || { echo "FAIL  recover message"; fail=1; }
 check "recover: state cleared" "$(kind)" ""
 
-# 3. empty prefix (the 2026-11 incident) -> stale alert immediately
-new_case; export MOCK_AWS_OUT="None"
+# 3. empty prefix (the 2026-11 incident) -> stale alert immediately. MOCK_AWS_EMPTY answers like the real CLI: the
+#    script's query must default the empty Contents list, or the run is a delayed, mislabelled "failed" instead.
+new_case; export MOCK_AWS_EMPTY=1
 check "empty: exit 0" "$(run)" 0
 check "empty: one post" "$(posts)" 1
 grep -q "EMPTY" "${MOCK_LOG}/slack.log" && echo "PASS  empty: message says EMPTY" || { echo "FAIL  empty message"; fail=1; }
