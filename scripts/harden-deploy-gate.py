@@ -14,11 +14,14 @@ and line endings, indentation and non-ASCII text are kept byte for byte):
   1. qa-gate job, 3 steps -> 4 steps. Inserts "Block on a stale QA report" (the report's
      summary.finished_at must be at most MAX_AGE_HOURS = 36 h old, compared in seconds) and
      replaces "Block on CRITICAL failures" with "Block on CRITICAL/HIGH failures or NOT_EXEC":
-     a FAIL or NOT_EXEC of a critical/high registry entry blocks. The one exception is a
-     NOT_EXEC of an entry the registry marks `gated` (a soak/paid test that only runs with an
-     env switch, so it is NOT_EXEC in every scheduled run); a FAIL of a gated entry still
-     blocks. The job's display name becomes "QA gate (block on critical/high fails,
-     not-executed and stale)".
+     a FAIL or NOT_EXEC of a critical/high registry entry blocks. So does a critical/high
+     registry entry that is ABSENT from the report's results altogether: a runner that dies
+     early still writes a summary, and what it never got to is "not executed" too (listed as
+     "not executed (absent from the report)"; an empty `results: []` blocks). The one
+     exception, for both, is an entry the registry marks `gated` (a soak/paid test that only
+     runs with an env switch, so it is NOT_EXEC in every scheduled run); a FAIL of a gated
+     entry still blocks. The job's display name becomes "QA gate (block on critical/high
+     fails, not-executed and stale)".
   2. The 5 vacuous id filters (`| grep -E '^IA-'` and friends) are dropped, so those repos
      gate on the full report like the other 18. Each filter is first PROVEN vacuous against
      the registry (it must match 0 of its ids); a filter that matches anything is left alone
@@ -42,6 +45,11 @@ ROLLOUT ORDER (important). The new block step reads `gated` from registry.json o
 FE-REG-014..020), the new gate blocks on their NOT_EXEC (FE-AUTH-021 is critical), i.e. on
 every deploy. Merge the automated-qa change that adds `gated` BEFORE any service repo gets
 the patched workflow. --self-test replays the real registry to show this.
+
+The same file is the list of what must have run: a critical/high, ungated entry added to
+registry.json before its test exists is "absent from the report" in every run and blocks every
+deploy until the test lands (or the entry is marked `gated`). Today all 210 such entries are in
+every report.
 
 Usage:
     python scripts/harden-deploy-gate.py --out-dir <dir>                 # dry run, all 23 repos
@@ -175,35 +183,62 @@ GATED_SKIP_LINE = (
     r'echo "    not blocking: $gated-gated test, NOT_EXEC is expected"; continue; fi'
 )
 
-_BLOCK_SCRIPT = (
-    r"""
+# The absent-id check, which --self-test deletes (these lines, exactly) to show that an empty report then passes (the
+# RED): a second jq command that appends one ABSENT row for every critical/high, ungated registry entry the report does
+# not mention at all, and the one line that words those rows. A runner that dies early still writes a summary, so what it
+# never got to is "not executed" just like a NOT_EXEC; without this an empty `results: []` would pass.
+ABSENT_JQ_LINES = r"""
+# A critical/high registry entry the report does not mention at all never ran (a runner that dies early still writes a
+# summary): it counts as NOT_EXEC, unless the registry marks it `gated`.
+jq -r --slurpfile reg /tmp/registry.json '
+  ((.summary.results // []) | map(select((.id | type) == "string") | {(.id): true}) | add // {}) as $seen
+  | ($reg[0].entries // [])[]
+  | select(.severity == "critical" or .severity == "high")
+  | select((.gated // "") == "" and $seen[.id] == null)
+  | [.id, "ABSENT", .severity, ""]
+  | @tsv
+' /tmp/latest.json >> /tmp/blocking.tsv
+""".strip("\n").split("\n")
+ABSENT_STATUS_LINE = r'if [[ "$status" == "ABSENT" ]]; then status="not executed (absent from the report)"; fi'
+
+_BLOCK_HEAD = r"""
 # Gate on the whole report: a FAIL or NOT_EXEC of a critical/high registry entry blocks the deploy.
 # One exception: a NOT_EXEC of an entry the registry marks `gated` (a soak/paid test that only runs with
 # an env switch, so it is NOT_EXEC in every scheduled run) is expected and does not block. A FAIL of it still does.
 jq -r --slurpfile reg /tmp/registry.json '
   ($reg[0].entries | map({(.id): .}) | add // {}) as $by
-  | .summary.results[]
+  | (.summary.results // [])[]
   | select(.status == "FAIL" or .status == "NOT_EXEC")
   | [.id, .status, ($by[.id].severity // "unknown"), ($by[.id].gated // "")]
   | @tsv
 ' /tmp/latest.json > /tmp/blocking.tsv
-if [[ ! -s /tmp/blocking.tsv ]]; then echo "No FAIL/NOT_EXEC results. Proceeding."; exit 0; fi
+""".strip("\n").split("\n")
+
+_BLOCK_LOOP_OPEN = r"""
+if [[ ! -s /tmp/blocking.tsv ]]; then echo "No FAIL, NOT_EXEC or absent results. Proceeding."; exit 0; fi
 blocking=0
 while IFS=$'\t' read -r id status sev gated; do
   [[ -z "$id" ]] && continue
-  echo "  $id (status=$status, severity=$sev${gated:+, gated=$gated})"
-"""
-    + "  "
-    + GATED_SKIP_LINE
-    + r"""
+""".strip("\n").split("\n")
+
+_BLOCK_LOOP_CLOSE = r"""
   if [[ "$sev" == "critical" || "$sev" == "high" ]]; then
     echo "::error::$sev QA $status blocking deploy: $id"; blocking=$((blocking+1))
   fi
 done < /tmp/blocking.tsv
-if [[ $blocking -gt 0 ]]; then echo "::error::$blocking CRITICAL/HIGH test(s) FAILing or NOT_EXEC - deploy blocked. See https://qa-reports.test.revhero.io/latest.md"; exit 1; fi
+if [[ $blocking -gt 0 ]]; then echo "::error::$blocking CRITICAL/HIGH test(s) FAILing, NOT_EXEC or absent from the report - deploy blocked. See https://qa-reports.test.revhero.io/latest.md"; exit 1; fi
 echo "No blocking results (a non-critical fail or a gated NOT_EXEC does not block) - deploy may proceed."
-"""
-).strip("\n").split("\n")
+""".strip("\n").split("\n")
+
+_BLOCK_SCRIPT = (
+    _BLOCK_HEAD
+    + ABSENT_JQ_LINES
+    + _BLOCK_LOOP_OPEN
+    + ["  " + ABSENT_STATUS_LINE]
+    + [r'  echo "  $id (status=$status, severity=$sev${gated:+, gated=$gated})"']
+    + ["  " + GATED_SKIP_LINE]
+    + _BLOCK_LOOP_CLOSE
+)
 
 PR_TITLE_OLD_RE = re.compile(
     r"""^([ \t]*)PR_TITLE_FIRST=\$\(printf '%s' "\$PR_TITLE" \| head -n1 \| cut -c1-120\)[ \t]*$"""
@@ -222,9 +257,8 @@ def stale_step_lines() -> List[str]:
     return _step(STEP_STALE, _STALE_SCRIPT)
 
 
-def block_step_lines(gated_exclusion: bool = True) -> List[str]:
-    script = _BLOCK_SCRIPT if gated_exclusion else [l for l in _BLOCK_SCRIPT if GATED_SKIP_LINE not in l]
-    return _step(STEP_BLOCK_NEW, script)
+def block_step_lines() -> List[str]:
+    return _step(STEP_BLOCK_NEW, _BLOCK_SCRIPT)
 
 
 def qa_gate_job_lines() -> List[str]:
@@ -743,7 +777,9 @@ for dir in "$W"/cases/*/; do
     bash --noprofile --norc $opts "$W/block.sh" >"$W/out/$name.$tag.block.log" 2>&1; rc_block=$?
     rm -f /tmp/blocking.tsv
     bash --noprofile --norc $opts "$W/block_red.sh" >"$W/out/$name.$tag.red.log" 2>&1; rc_red=$?
-    printf 'RESULT\t%s\t%s\t%s\t%s\t%s\n' "$name" "$opts" "$rc_stale" "$rc_block" "$rc_red"
+    rm -f /tmp/blocking.tsv
+    bash --noprofile --norc $opts "$W/block_red_absent.sh" >"$W/out/$name.$tag.redabs.log" 2>&1; rc_red_abs=$?
+    printf 'RESULT\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$opts" "$rc_stale" "$rc_block" "$rc_red" "$rc_red_abs"
   done
 done
 long=$(printf 'x%.0s' $(seq 1 300))
@@ -796,13 +832,25 @@ def _self_test_cases(real_entries: List[Dict]) -> List[Dict]:
 
     cases: List[Dict] = []
 
+    # red_ok: does the step WITHOUT the gated exclusion pass? red_abs_ok: does it pass WITHOUT the absent-id check?
+    # Both default to the real step's outcome, since most cases have neither a gated NOT_EXEC nor a missing id.
     def add(name: str, report: Dict, stale_ok: bool, block_ok: bool, red_ok: Optional[bool] = None,
-            registry: Optional[Dict] = None, note: str = "") -> None:
+            registry: Optional[Dict] = None, note: str = "", red_abs_ok: Optional[bool] = None) -> None:
         cases.append({
             "name": name, "report": report, "registry": registry or ST_REGISTRY,
             "stale_ok": stale_ok, "block_ok": block_ok,
-            "red_ok": block_ok if red_ok is None else red_ok, "note": note,
+            "red_ok": block_ok if red_ok is None else red_ok,
+            "red_abs_ok": block_ok if red_abs_ok is None else red_abs_ok, "note": note,
         })
+
+    def without(results: Dict[str, str], *ids: str) -> Dict[str, str]:
+        return {k: v for k, v in results.items() if k not in ids}
+
+    def no_results_field() -> Dict:
+        rep = _report(base)
+        del rep["summary"]["results"]
+        del rep["results"]
+        return rep
 
     add("clean-fresh", _report(base), True, True, note="a fresh clean report passes")
     add("critical-fail", _report(st(CRIT_001="FAIL")), True, False, note="a critical FAIL blocks")
@@ -828,6 +876,23 @@ def _self_test_cases(real_entries: List[Dict]) -> List[Dict]:
     add("stale-no-finished-at", _report(base, finished_at=None), False, True, note="no summary.finished_at blocks")
     add("stale-garbage-finished-at", _report(base, finished_at="not-a-date"), False, True, note="an unparseable finished_at blocks")
 
+    # A report that does not mention a registry entry at all: the runner never got to it (a runner that dies early still
+    # writes a summary). Critical/high ungated entries must be in the report; medium/low and gated ones need not be.
+    add("empty-results", _report({}), True, False, red_abs_ok=True,
+        note="a fresh report with `results: []` blocks: nothing ran (the RED: without the absent-id check it passes)")
+    add("no-results-field", no_results_field(), True, False, red_abs_ok=True, note="a fresh summary with no `results` at all blocks")
+    add("missing-critical-id", _report(without(base, "T-CRIT-002")), True, False, red_abs_ok=True,
+        note="a fresh report missing one critical ungated id blocks")
+    add("missing-high-id", _report(without(base, "T-HIGH-001")), True, False, red_abs_ok=True,
+        note="a fresh report missing one high ungated id blocks")
+    add("missing-gated-ids-only", _report(without(base, "T-GCRIT-001", "T-GHIGH-001")), True, True,
+        note="a fresh report missing only gated ids passes")
+    add("missing-medium-low-only", _report(without(base, "T-MED-001", "T-LOW-001", "T-GMED-001")), True, True,
+        note="medium and low ids need not be in the report")
+    add("gated-notexec-missing-critical",
+        _report(without(st(GCRIT_001="NOT_EXEC", GHIGH_001="NOT_EXEC"), "T-CRIT-001")), True, False, red_ok=False, red_abs_ok=True,
+        note="a gated NOT_EXEC does not hide a missing critical id")
+
     # The real registry, the way a scheduled run reports it: every test PASS, the gated ones NOT_EXEC.
     real_gated = [e["id"] for e in real_entries if e.get("gated")]
     real_results = {e["id"]: ("NOT_EXEC" if e.get("gated") else "PASS") for e in real_entries}
@@ -838,6 +903,15 @@ def _self_test_cases(real_entries: List[Dict]) -> List[Dict]:
         note=f"the real registry ({len(real_entries)} ids, {len(real_gated)} gated) in the shape of a scheduled run passes")
     add("real-registry-without-gated", real_report, True, False, registry=stripped,
         note="the same report against a registry WITHOUT `gated` blocks: land registry.json first")
+    unknown = [{"id": "UNKNOWN-unit01", "status": "PASS", "duration_ms": 1}]
+    required = [e["id"] for e in real_entries if e["severity"] in ("critical", "high") and not e.get("gated")]
+    add("real-registry-empty-report", _report({}), True, False, registry=real_registry, red_abs_ok=True,
+        note=f"the real registry with `results: []` blocks: {len(required)} critical/high ungated ids never ran")
+    first_critical = next(e["id"] for e in real_entries if e["severity"] == "critical" and not e.get("gated"))
+    add("real-registry-one-critical-missing", _report(without(real_results, first_critical), extra=unknown), True, False,
+        registry=real_registry, red_abs_ok=True, note=f"the real scheduled-run report minus {first_critical} blocks")
+    add("real-registry-gated-ids-missing", _report(without(real_results, *real_gated), extra=unknown), True, True,
+        registry=real_registry, note="the real report without the gated ids at all passes")
     return cases
 
 
@@ -921,6 +995,13 @@ def self_test(args: argparse.Namespace) -> int:
     check(len(red_lines) == len(block_run.splitlines(keepends=True)) - 1, "the gated exclusion is exactly one line of the block step")
     check(block_run == "\n".join(l[10:] for l in block_step_lines()[2:]) + "\n", "the block step YAML-parses to the script this tool generated")
     red_run = "".join(red_lines)
+    block_script_lines = block_run.splitlines()
+    no_absent = _remove_block(block_script_lines, ABSENT_JQ_LINES)
+    no_absent = _remove_block(no_absent, ["  " + ABSENT_STATUS_LINE]) if no_absent is not None else None
+    absent_len = len(ABSENT_JQ_LINES) + 1
+    check(no_absent is not None and len(block_script_lines) - len(no_absent) == absent_len,
+          f"the absent-id check is exactly {absent_len} lines of the block step (one jq command, and the line that words its rows)")
+    red_abs_run = "\n".join(no_absent or []) + "\n"
 
     fix_lines = [l.strip() for l in (std.new_text or "").splitlines() if l.strip().startswith("PR_TITLE_FIRST=")]
     old_pr = "set -euo pipefail\nPR_TITLE_FIRST=$(printf '%s' \"$PR_TITLE\" | head -n1 | cut -c1-120)\nprintf '%s' \"$PR_TITLE_FIRST\"\n"
@@ -931,6 +1012,7 @@ def self_test(args: argparse.Namespace) -> int:
         (workdir / "stale.sh").write_text(stale_run, encoding="utf-8", newline="\n")
         (workdir / "block.sh").write_text(block_run, encoding="utf-8", newline="\n")
         (workdir / "block_red.sh").write_text(red_run, encoding="utf-8", newline="\n")
+        (workdir / "block_red_absent.sh").write_text(red_abs_run, encoding="utf-8", newline="\n")
         (workdir / "pr_title_fix.sh").write_text(
             "\n".join(fix_lines) + "\nprintf '%s' \"$PR_TITLE_FIRST\"\n", encoding="utf-8", newline="\n")
         (workdir / "pr_title_old.sh").write_text(old_pr, encoding="utf-8", newline="\n")
@@ -945,12 +1027,12 @@ def self_test(args: argparse.Namespace) -> int:
         if stdout is None:
             check(False, "could not run the shell steps: " + how)
         else:
-            got: Dict[Tuple[str, str], Tuple[int, int, int]] = {}
+            got: Dict[Tuple[str, str], Tuple[int, int, int, int]] = {}
             pr: Dict[str, Tuple[str, str, str]] = {}
             for line in stdout.splitlines():
                 parts = line.split("\t")
-                if parts[0] == "RESULT" and len(parts) == 6:
-                    got[(parts[1], parts[2])] = (int(parts[3]), int(parts[4]), int(parts[5]))
+                if parts[0] == "RESULT" and len(parts) == 7:
+                    got[(parts[1], parts[2])] = (int(parts[3]), int(parts[4]), int(parts[5]), int(parts[6]))
                 elif parts[0] == "PRTITLE" and len(parts) >= 4:
                     pr[parts[1] + ":" + parts[2]] = (parts[3], parts[4] if len(parts) > 4 else "", parts[5] if len(parts) > 5 else "")
             for c in cases:
@@ -961,15 +1043,36 @@ def self_test(args: argparse.Namespace) -> int:
                 if modes["-e"] != modes["-eo pipefail"]:
                     check(False, f"{c['name']}: `bash -e` and `bash -eo pipefail` disagree: {modes}")
                     continue
-                rc_stale, rc_block, rc_red = modes["-e"]  # type: ignore[misc]
-                ok = (rc_stale == 0) == c["stale_ok"] and (rc_block == 0) == c["block_ok"] and (rc_red == 0) == c["red_ok"]
+                rc_stale, rc_block, rc_red, rc_red_abs = modes["-e"]  # type: ignore[misc]
+                ok = ((rc_stale == 0) == c["stale_ok"] and (rc_block == 0) == c["block_ok"]
+                      and (rc_red == 0) == c["red_ok"] and (rc_red_abs == 0) == c["red_abs_ok"])
                 verdict = "deploy PASSES" if rc_stale == 0 and rc_block == 0 else "deploy BLOCKED"
-                check(ok, f"{c['name']:<30} {verdict:<15} (stale rc={rc_stale}, block rc={rc_block}, block-without-gated-exclusion rc={rc_red})  {c['note']}")
-            # The RED, stated on its own.
+                check(ok, f"{c['name']:<36} {verdict:<15} (stale rc={rc_stale}, block rc={rc_block}, "
+                          f"w/o gated-exclusion rc={rc_red}, w/o absent-check rc={rc_red_abs})  {c['note']}")
+            # The REDs, stated on their own.
             for name in ("gated-notexec", "real-registry-replay"):
-                c = next(c for c in cases if c["name"] == name)
-                rc = got.get((name, "-e"), (0, 0, 0))
+                rc = got.get((name, "-e"), (0, 0, 0, 0))
                 check(rc[1] == 0 and rc[2] != 0, f"RED {name}: with the gated exclusion the step passes (rc={rc[1]}); without it, it blocks (rc={rc[2]})")
+            for name in ("empty-results", "real-registry-empty-report"):
+                rc = got.get((name, "-e"), (0, 0, 0, 0))
+                check(rc[1] != 0 and rc[3] == 0,
+                      f"RED {name}: with the absent-id check the step blocks (rc={rc[1]}); without it, the empty report passes (rc={rc[3]})")
+            # What the log says about an absent id.
+            absent_msg = "not executed (absent from the report)"
+
+            def block_log(case: str) -> str:
+                p = workdir / "out" / f"{case}.-e.block.log"
+                return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+
+            log = block_log("missing-critical-id")
+            check(f"::error::critical QA {absent_msg} blocking deploy: T-CRIT-002" in log and log.count(absent_msg) == 2
+                  and "1 CRITICAL/HIGH test(s) FAILing, NOT_EXEC or absent from the report" in log,
+                  f"missing-critical-id: the log lists T-CRIT-002 as \"{absent_msg}\" and counts it in the block message")
+            log = block_log("empty-results")
+            check(all(f"::error::{sev} QA {absent_msg} blocking deploy: {i}" in log
+                      for sev, i in (("critical", "T-CRIT-001"), ("critical", "T-CRIT-002"), ("high", "T-HIGH-001")))
+                  and "T-GCRIT-001" not in log and "3 CRITICAL/HIGH test(s)" in log,
+                  "empty-results: the log lists the 3 critical/high ungated ids as absent, and no gated id")
             # FU-224.
             for n, want in (("1", "short title"), ("2", "first line"), ("3", "x" * 120), ("4", ""), ("5", "multi")):
                 r = pr.get("new:" + n)
@@ -977,17 +1080,26 @@ def self_test(args: argparse.Namespace) -> int:
             old_big, new_big = pr.get("old-big:0"), pr.get("new-big:0")
             check(new_big is not None and new_big[0] == "0", "FU-224: a 105 KB multi-line title is fine with the new lines")
             print(f"  info: the OLD printf|head|cut pipeline on that same title exits {old_big[0] if old_big else '?'} under pipefail (141 = SIGPIPE)")
-            sample = (workdir / "out" / "gated-notexec.-e.block.log")
-            if sample.exists():
-                print("\n  block step log for `gated-notexec`:")
-                for l in sample.read_text(encoding="utf-8", errors="replace").splitlines():
-                    print("    " + l)
+            for name in ("gated-notexec", "missing-critical-id"):
+                sample = workdir / "out" / f"{name}.-e.block.log"
+                if sample.exists():
+                    print(f"\n  block step log for `{name}`:")
+                    for l in sample.read_text(encoding="utf-8", errors="replace").splitlines():
+                        print("    " + l)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
     bad = [w for ok, w in results if not ok]
     print(f"\n{len(results) - len(bad)} of {len(results)} checks passed" + ("" if not bad else f"; FAILED: {len(bad)}"))
     return 1 if bad else 0
+
+
+def _remove_block(lines: List[str], block: List[str]) -> Optional[List[str]]:
+    """`lines` without the one run of lines equal to `block`; None unless it occurs exactly once."""
+    hits = [i for i in range(len(lines) - len(block) + 1) if lines[i:i + len(block)] == block]
+    if len(hits) != 1:
+        return None
+    return lines[:hits[0]] + lines[hits[0] + len(block):]
 
 
 def _job_text(text: str, job: str) -> str:

@@ -78,6 +78,7 @@ Reports drop to `runner/reports/<run-id>/`. Failure screenshots go to `runner/re
 |---|---|
 | `severity: critical` or `high` failing (FAIL) | Prod deploy **blocked** — qa-gate exits 1 |
 | `severity: critical` or `high` that did not run (NOT_EXEC) | Prod deploy **blocked**, unless the registry marks the entry `gated` (see Test conventions) |
+| `severity: critical` or `high` registry entry (not `gated`) missing from the report's results | Prod deploy **blocked**, listed as "not executed (absent from the report)": a runner that died early still writes a summary, and an empty `results: []` blocks |
 | Report older than 36 h (`summary.finished_at`) | Prod deploy **blocked** |
 | `severity: medium` / `low` failing | Deploy proceeds, GitHub Issue stays open until fixed |
 
@@ -143,7 +144,7 @@ reports). A repo that has not been patched yet still blocks only on a critical F
 
 ## Test conventions
 
-- **Severity → CI behavior.** `severity: critical` and `high` block prod deploys (a FAIL, or a NOT_EXEC that is not `gated`); `medium` / `low` open issues but don't block. Set thoughtfully — `critical` is for anti-enumeration, login rate-limit, IDOR, SQL injection, payment integrity, multi-tenant isolation. Functional bugs are usually `high`, and a flaky `high` test now holds up deploys, so fix the flake rather than the severity.
+- **Severity → CI behavior.** `severity: critical` and `high` block prod deploys (a FAIL, or a NOT_EXEC that is not `gated`); `medium` / `low` open issues but don't block. Set thoughtfully — `critical` is for anti-enumeration, login rate-limit, IDOR, SQL injection, payment integrity, multi-tenant isolation. Functional bugs are usually `high`, and a flaky `high` test now holds up deploys, so fix the flake rather than the severity. The registry is also the list of what must have run: a `critical`/`high` entry (not `gated`) added before its test exists is absent from every report and blocks every deploy until the test lands.
 - **Tags.** `@paid` tests run only when `QA_RUN_PAID=1` (avoids touching real payment processors). `@needs-toky`, `@needs-pipedrive`, `@needs-google-oauth` mark fixtures that need external creds.
 - **`gated` (registry field).** A test that runs only when an env switch is on is NOT_EXEC in every ordinary run (`RATELIMIT_SOAK=1`: FE-AUTH-021..023, `soak`; `QA_RUN_PAID=1`: FE-REG-014..020, `paid`). The registry marks such an entry `"gated": "soak" | "paid"` and the deploy gate does not block on its NOT_EXEC; a FAIL of it still blocks. The list lives in `GATED_IDS` in `scripts/build-registry.ts` (a rebuild stamps it; it is not carried over from the old file). Add a new `skipIf` test there, or its NOT_EXEC blocks every deploy.
 - **Avoid the FE login form for fixture purposes.** Use `loginAs(role)` (which hits the BFF API). Tests that explicitly verify the FORM (e.g., FE-AUTH-019 spinner, FE-AUTH-020 rate limit) interact with the form directly and use deliberately-wrong credentials so they don't burn rate-limit budget on the real test admin.
